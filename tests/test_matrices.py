@@ -297,6 +297,29 @@ class TestHDFMatrices:
             check_names=False,
         )
 
+    def test_context_manager_reuses_and_closes_handle(
+        self, tmp_path: pathlib.Path, tp_hdf_matrices: "MatricesResults"
+    ) -> None:
+        """Test HDFMatrices can keep a single OMX handle open during batched operations."""
+        saved_path = tp_hdf_matrices.test.save(tmp_path / "context-managed")
+        loaded = matrices.HDFMatrices.load(saved_path)
+        slice_ = next(tp_hdf_matrices.segmentation_.iter_slices())
+        matrix = tp_hdf_matrices.data[slice_]
+
+        with loaded as managed:
+            assert managed._managed_file is not None
+            managed.set_matrix(matrix * 3, slice_)
+            got = managed.get_matrix(slice_).data
+            pd.testing.assert_frame_equal(
+                matrix * 3,
+                got,
+                check_index_type=False,
+                check_column_type=False,
+                check_names=False,
+            )
+
+        assert loaded._managed_file is None
+
     def test_save_to_existing_source_path_fails(
         self, tmp_path: pathlib.Path, tp_hdf_matrices: "MatricesResults"
     ) -> None:

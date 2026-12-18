@@ -909,6 +909,8 @@ class HDFMatrices(MatricesBase):
         self._keys: dict[segmentation.SegmentationSlice, str] = {}
         self._complevel = complevel
         self._complib = complib
+        self._managed_file: omx.OMXFile | None = None
+        self._managed_mode: str | None = None
 
         self._path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -935,6 +937,58 @@ class HDFMatrices(MatricesBase):
     def path(self) -> pathlib.Path:
         """Path to HDF file containing the matrices."""
         return self._path
+
+    def __enter__(self) -> Self:
+        """Open OMX handle for reuse across operations."""
+        self._ensure_omx_file()
+        self._open_managed_file(mode="a")
+        return self
+
+    def __exit__(self, exc_type, exc, exc_tb) -> None:
+        """Close any managed OMX handle."""
+        self._close_managed_file()
+
+    def _open_managed_file(self, mode: str) -> omx.OMXFile:
+        """Open and cache OMX handle with compatible mode."""
+        if self._managed_file is not None:
+            if self._managed_mode == "a" or self._managed_mode == mode:
+                return self._managed_file
+            self._managed_file.close()
+            self._managed_file = None
+            self._managed_mode = None
+
+        kwargs: dict[str, object] = {}
+        if mode == "a":
+            kwargs["filters"] = tables.Filters(
+                complevel=self._complevel,
+                complib=self._complib,
+                shuffle=False,
+            )
+        self._managed_file = omx.OMXFile(self._path, mode=mode, **kwargs)
+        self._managed_mode = mode
+        return self._managed_file
+
+    def _close_managed_file(self) -> None:
+        """Close and clear managed OMX handle."""
+        if self._managed_file is None:
+            return
+        self._managed_file.close()
+        self._managed_file = None
+        self._managed_mode = None
+
+    def _acquire_file(self, mode: str) -> tuple[omx.OMXFile, bool]:
+        """Return OMX handle and whether caller should close it."""
+        if self._managed_file is not None:
+            return self._open_managed_file(mode), False
+
+        kwargs: dict[str, object] = {}
+        if mode == "a":
+            kwargs["filters"] = tables.Filters(
+                complevel=self._complevel,
+                complib=self._complib,
+                shuffle=False,
+            )
+        return omx.OMXFile(self._path, mode=mode, **kwargs), True
 
     def _get_key(self, slice_: segmentation.SegmentationSlice) -> str:
         """Get HDF key for given slice, generates it if not already present."""
@@ -971,7 +1025,8 @@ class HDFMatrices(MatricesBase):
 
     def _validate_omx_compatibility(self) -> None:
         """Raise ValueError if file doesn't look like expected OMX-compatible storage."""
-        with omx.OMXFile(self._path, mode="r") as file:
+        file, should_close = self._acquire_file(mode="r")
+        try:
             if file.shape != self._omx_shape:
                 expected_shape = self._omx_shape
                 raise ValueError(
@@ -980,6 +1035,9 @@ class HDFMatrices(MatricesBase):
                 )
             if not np.array_equal(np.sort(file.zones), np.sort(self._zoning.zone_ids)):
                 raise ValueError(f"{self._path} zones don't match zoning system")
+        finally:
+            if should_close:
+                file.close()
 
     def _metadata_frame(self) -> pd.DataFrame:
         """Build metadata required for path-only loading."""
@@ -1105,15 +1163,8 @@ class HDFMatrices(MatricesBase):
         key = self._get_key(slice_)
         self.validate_matrix(matrix, key)
 
-        with omx.OMXFile(
-            self._path,
-            mode="a",
-            filters=tables.Filters(
-                complevel=self._complevel,
-                complib=self._complib,
-                shuffle=False,
-            ),
-        ) as file:
+        file, should_close = self._acquire_file(mode="a")
+        try:
             matrix = matrix.reindex(index=file.zones, columns=file.zones)
             try:
                 file.get_node("/data", key)
@@ -1122,6 +1173,9 @@ class HDFMatrices(MatricesBase):
             else:
                 file.remove_node("/data", key)
             file.set_matrix_level(key, matrix)
+        finally:
+            if should_close:
+                file.close()
         self._write_metadata(self._path)
         LOG.debug("Written %s matrix to %s", key, self._path)
 
@@ -1129,10 +1183,14 @@ class HDFMatrices(MatricesBase):
         """Load the matrix from HDF."""
         self.validate_slice(slice_)
         key = self._get_key(slice_)
-        with omx.OMXFile(self._path, mode="r") as file:
+        file, should_close = self._acquire_file(mode="r")
+        try:
             if key not in file.matrix_levels:
                 raise KeyError(f"no matrix found for {slice_}")
             data = file.get_matrix_level(key)
+        finally:
+            if should_close:
+                file.close()
 
         data.index.name = "origin"
         data.columns.name = "destination"
