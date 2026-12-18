@@ -15,7 +15,6 @@ from typing import Self
 # Third Party
 import caf.base as cbase
 import caf.toolkit as ctk
-import h5py
 import numpy as np
 import pandas as pd
 import tables
@@ -63,6 +62,37 @@ class Matrix:
 
     data: pd.DataFrame
     slice: segmentation.SegmentationSlice
+
+
+@dataclasses.dataclass
+class HDFMetadata:
+    """Typed metadata persisted alongside HDF matrices."""
+
+    version: int
+    matrix_type: str
+    key_template: str
+
+    @classmethod
+    def from_dataframe(cls, metadata: pd.DataFrame) -> "HDFMetadata":
+        if len(metadata) != 1:
+            raise ValueError(f"expected 1 metadata row not {len(metadata)}")
+        row = metadata.iloc[0]
+        return cls(
+            version=int(row["version"]),
+            matrix_type=str(row["matrix_type"]),
+            key_template=str(row["key_template"]),
+        )
+
+    def to_dataframe(self) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "version": self.version,
+                    "matrix_type": self.matrix_type,
+                    "key_template": self.key_template,
+                }
+            ]
+        )
 
 
 class MatricesBase(abc.ABC):
@@ -911,6 +941,7 @@ class HDFMatrices(MatricesBase):
         self._complib = complib
         self._managed_file: omx.OMXFile | None = None
         self._managed_mode: str | None = None
+        self._cache: dict[segmentation.SegmentationSlice, pd.DataFrame] = {}
 
         self._path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1041,15 +1072,11 @@ class HDFMatrices(MatricesBase):
 
     def _metadata_frame(self) -> pd.DataFrame:
         """Build metadata required for path-only loading."""
-        return pd.DataFrame(
-            [
-                {
-                    "version": self._metadata_version,
-                    "matrix_type": self._type.name,
-                    "key_template": self._raw_key_template,
-                }
-            ]
-        )
+        return HDFMetadata(
+            version=self._metadata_version,
+            matrix_type=self._type.name,
+            key_template=self._raw_key_template,
+        ).to_dataframe()
 
     @staticmethod
     def _same_file(path1: pathlib.Path, path2: pathlib.Path) -> bool:
@@ -1070,10 +1097,10 @@ class HDFMatrices(MatricesBase):
         if existing_metadata is not None:
             self._validate_metadata_frame(path, existing_metadata)
 
-        with h5py.File(path, "r") as file:
-            has_segmentation = "segmentation" in file
-            has_zoning = f"zoning_{self._zoning.name}" in file
-            has_zoning_meta = f"zoning_meta_{self._zoning.name}" in file
+        with tables.open_file(path, mode="r") as file:
+            has_segmentation = "/segmentation" in file
+            has_zoning = f"/zoning_{self._zoning.name}" in file
+            has_zoning_meta = f"/zoning_meta_{self._zoning.name}" in file
 
         if has_segmentation:
             segmentation_ = cbase.Segmentation.load(path, "hdf")
@@ -1096,18 +1123,15 @@ class HDFMatrices(MatricesBase):
             return None
 
     def _validate_metadata_frame(self, path: pathlib.Path, metadata: pd.DataFrame) -> None:
-        if len(metadata) != 1:
-            raise ValueError(f"expected 1 metadata row in {path} not {len(metadata)}")
-
-        row = metadata.iloc[0]
-        if str(row["matrix_type"]) != self._type.name:
+        typed = HDFMetadata.from_dataframe(metadata)
+        if typed.matrix_type != self._type.name:
             raise ValueError(
-                f"{path} matrix type metadata ({row['matrix_type']}) does not match"
+                f"{path} matrix type metadata ({typed.matrix_type}) does not match"
                 f" matrices type ({self._type.name})"
             )
-        if str(row["key_template"]) != self._raw_key_template:
+        if typed.key_template != self._raw_key_template:
             raise ValueError(
-                f"{path} key template metadata ({row['key_template']}) does not match"
+                f"{path} key template metadata ({typed.key_template}) does not match"
                 f" matrices key template ({self._raw_key_template})"
             )
 
@@ -1122,10 +1146,10 @@ class HDFMatrices(MatricesBase):
             existing_metadata = None
 
         if existing_metadata is not None and len(existing_metadata) == 1:
-            row = existing_metadata.iloc[0]
+            row = HDFMetadata.from_dataframe(existing_metadata)
             metadata_missing = (
-                str(row["matrix_type"]) != self._type.name
-                or str(row["key_template"]) != self._raw_key_template
+                row.matrix_type != self._type.name
+                or row.key_template != self._raw_key_template
             )
 
         if metadata_missing:
@@ -1137,10 +1161,10 @@ class HDFMatrices(MatricesBase):
             )
         zoning_key = f"zoning_{self._zoning.name}"
         zoning_meta_key = f"zoning_meta_{self._zoning.name}"
-        with h5py.File(path, "a") as file:
-            has_segmentation = "segmentation" in file
-            has_zoning = zoning_key in file
-            has_zoning_meta = zoning_meta_key in file
+        with tables.open_file(path, mode="a") as file:
+            has_segmentation = "/segmentation" in file
+            has_zoning = f"/{zoning_key}" in file
+            has_zoning_meta = f"/{zoning_meta_key}" in file
 
         if not has_segmentation:
             self._segmentation.save(path, "hdf")
@@ -1149,10 +1173,11 @@ class HDFMatrices(MatricesBase):
             self._zoning.zones_data.reset_index().to_hdf(path, key=zoning_key, mode="a")
 
         if not has_zoning_meta:
-            with h5py.File(path, "a") as file:
-                file.create_dataset(
+            with tables.open_file(path, mode="a") as file:
+                file.create_array(
+                    "/",
                     zoning_meta_key,
-                    data=self._zoning.metadata.to_yaml().encode("utf-8"),
+                    obj=np.bytes_(self._zoning.metadata.to_yaml().encode("utf-8")),
                 )
 
     def set_matrix(self, matrix: pd.DataFrame, slice_: segmentation.SegmentationSlice) -> None:
@@ -1173,6 +1198,7 @@ class HDFMatrices(MatricesBase):
             else:
                 file.remove_node("/data", key)
             file.set_matrix_level(key, matrix)
+            self._cache[slice_] = matrix.copy()
         finally:
             if should_close:
                 file.close()
@@ -1182,6 +1208,10 @@ class HDFMatrices(MatricesBase):
     def get_matrix(self, slice_: segmentation.SegmentationSlice) -> Matrix:
         """Load the matrix from HDF."""
         self.validate_slice(slice_)
+        cached = self._cache.get(slice_)
+        if cached is not None:
+            return Matrix(cached.copy(), slice_)
+
         key = self._get_key(slice_)
         file, should_close = self._acquire_file(mode="r")
         try:
@@ -1195,6 +1225,7 @@ class HDFMatrices(MatricesBase):
         data.index.name = "origin"
         data.columns.name = "destination"
         self.validate_matrix(data, key)
+        self._cache[slice_] = data.copy()
         return Matrix(data, slice_)
 
     def new(  # noqa: D102
@@ -1238,8 +1269,8 @@ class HDFMatrices(MatricesBase):
             return False
         return True
 
-    def save(self, path: pathlib.Path) -> pathlib.Path:
-        """Save matrices, segmentation and zoning to a single HDF file."""
+    def copy(self, path: pathlib.Path) -> pathlib.Path:
+        """Copy matrices, segmentation and zoning to a new HDF file."""
         path = self._normalise_path(path, add_default_suffix=True)
         if self._same_file(path, self._path):
             raise ValueError(f"cannot save matrices to source file path: {path}")
@@ -1266,6 +1297,10 @@ class HDFMatrices(MatricesBase):
         self._zoning.save(path, "hdf")
         return path
 
+    def save(self, path: pathlib.Path) -> pathlib.Path:
+        """Save matrices to a new path (compatibility alias for :meth:`copy`)."""
+        return self.copy(path)
+
     @classmethod
     def load(cls, path: pathlib.Path) -> "HDFMatrices":
         """Load matrices and metadata from a single HDF file path."""
@@ -1281,13 +1316,13 @@ class HDFMatrices(MatricesBase):
         if len(metadata) != 1:
             raise ValueError(f"expected 1 metadata row in {path} not {len(metadata)}")
 
-        row = metadata.iloc[0]
+        typed = HDFMetadata.from_dataframe(metadata)
         try:
-            type_ = MatrixType[str(row["matrix_type"])]
+            type_ = MatrixType[typed.matrix_type]
         except KeyError as exc:
-            raise ValueError(f"invalid matrix type in metadata: {row['matrix_type']}") from exc
+            raise ValueError(f"invalid matrix type in metadata: {typed.matrix_type}") from exc
 
-        key_template = str(row["key_template"])
+        key_template = typed.key_template
         segmentation_ = cbase.Segmentation.load(path, "hdf")
         zoning = cbase.ZoningSystem.load(path, "hdf")
         if not isinstance(zoning, cbase.ZoningSystem):

@@ -330,6 +330,26 @@ class TestHDFMatrices:
         with pytest.raises(ValueError, match="cannot save matrices to source file path"):
             loaded.save(saved_path)
 
+    def test_copy_writes_equivalent_file(
+        self, tmp_path: pathlib.Path, tp_hdf_matrices: "MatricesResults"
+    ) -> None:
+        """Test copy writes an equivalent HDF output file."""
+        source = tp_hdf_matrices.test.save(tmp_path / "source-copy")
+        loaded = matrices.HDFMatrices.load(source)
+        copied_path = loaded.copy(tmp_path / "copied-output")
+        copied = matrices.HDFMatrices.load(copied_path)
+
+        for slice_ in tp_hdf_matrices.segmentation_.iter_slices():
+            expected = loaded.get_matrix(slice_).data
+            got = copied.get_matrix(slice_).data
+            pd.testing.assert_frame_equal(
+                expected,
+                got,
+                check_index_type=False,
+                check_column_type=False,
+                check_names=False,
+            )
+
     def test_set_matrix_aligns_axes_to_zone_order(
         self, tmp_path: pathlib.Path, tp_hdf_matrices: "MatricesResults"
     ) -> None:
